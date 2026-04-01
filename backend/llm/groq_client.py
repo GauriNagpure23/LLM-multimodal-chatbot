@@ -1,28 +1,57 @@
 # backend/llm/groq_client.py
 """
 groq_client.py — Groq LLM client (text + vision).
-Import: from backend.llm.groq_client import generate_chat_response
+
+FIXES:
+- GROQ_API_KEY and HEADERS are now read dynamically on every call,
+  not frozen at import time.  This means setting the key in .env or the
+  shell environment always works, even if the module was imported before
+  the key was present.
+- load_dotenv() now uses find_dotenv(usecwd=True) so it reliably finds
+  the project's .env regardless of the working directory.
+- voice_handler.py gets the same treatment (it also froze the key).
 """
 
 import os
 import time
 import requests
-from dotenv import load_dotenv
+from dotenv import load_dotenv, find_dotenv
 
-load_dotenv()
+# ── Load .env aggressively ────────────────────────────────────────────
+# find_dotenv searches upward from cwd; override=True means an already-
+# set env var is updated when the .env value differs.
+_dotenv_path = find_dotenv(usecwd=True)
+load_dotenv(_dotenv_path if _dotenv_path else ".env", override=True)
 
-GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
+# ── Constants (not the key — that's always read fresh) ───────────────
 MODEL_TEXT   = "llama-3.1-8b-instant"
 MODEL_VISION = "meta-llama/llama-4-scout-17b-16e-instruct"
 URL          = "https://api.groq.com/openai/v1/chat/completions"
-HEADERS      = {"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"}
+
 MAX_RETRIES  = 2
 TIMEOUT      = 45
 MAX_TOKENS   = 1024
 MAX_HISTORY  = 12
 
 
-def _is_vision(messages):
+# ── Key + header helpers ─────────────────────────────────────────────
+
+def _get_key() -> str:
+    """Read GROQ_API_KEY fresh from the environment every time."""
+    return os.environ.get("GROQ_API_KEY", "").strip()
+
+
+def _get_headers() -> dict:
+    """Build Authorization header with the current key."""
+    return {
+        "Authorization": f"Bearer {_get_key()}",
+        "Content-Type": "application/json",
+    }
+
+
+# ── Vision detector ──────────────────────────────────────────────────
+
+def _is_vision(messages) -> bool:
     for m in messages:
         c = m.get("content", "")
         if isinstance(c, list):
@@ -32,7 +61,9 @@ def _is_vision(messages):
     return False
 
 
-def _sanitize(messages):
+# ── Message sanitizer ────────────────────────────────────────────────
+
+def _sanitize(messages) -> list:
     out = []
     for m in messages:
         if not isinstance(m, dict):
@@ -57,17 +88,28 @@ def _sanitize(messages):
     return out
 
 
-def _call(payload):
+# ── Core HTTP call ───────────────────────────────────────────────────
+
+def _call(payload: dict):
+    """
+    POST to Groq.  Headers are rebuilt on every attempt so a key set
+    after import is always picked up.
+    """
     for attempt in range(MAX_RETRIES + 1):
         try:
-            r = requests.post(URL, headers=HEADERS, json=payload, timeout=TIMEOUT)
+            r = requests.post(
+                URL,
+                headers=_get_headers(),   # ← fresh headers each attempt
+                json=payload,
+                timeout=TIMEOUT,
+            )
             if r.status_code == 200:
                 data = r.json()
                 return data["choices"][0]["message"]["content"]
             print(f"Groq HTTP {r.status_code}: {r.text[:200]}")
             time.sleep(1)
         except requests.Timeout:
-            print(f"Groq timeout attempt {attempt + 1}")
+            print(f"Groq timeout (attempt {attempt + 1})")
             time.sleep(1)
         except Exception as e:
             print("Groq error:", e)
@@ -75,29 +117,36 @@ def _call(payload):
     return None
 
 
+# ── Public API ───────────────────────────────────────────────────────
+
 def generate_response(prompt: str) -> str:
-    if not GROQ_API_KEY:
-        return "⚠️ GROQ_API_KEY not set."
+    key = _get_key()
+    if not key:
+        return "⚠️ GROQ_API_KEY not set. Add it to your .env file or environment."
     result = _call({
         "model": MODEL_TEXT,
         "messages": [{"role": "user", "content": str(prompt)}],
         "temperature": 0.5,
         "max_tokens": MAX_TOKENS,
     })
-    return result.strip() if result else "⚠️ LLM error."
+    return result.strip() if result else "⚠️ LLM error. Check your GROQ_API_KEY."
 
 
 def generate_chat_response(messages: list) -> str:
-    if not GROQ_API_KEY:
-        return "⚠️ GROQ_API_KEY not set."
+    key = _get_key()
+    if not key:
+        return "⚠️ GROQ_API_KEY not set. Add it to your .env file or environment."
+
     if not isinstance(messages, list):
         messages = [{"role": "user", "content": str(messages)}]
+
     messages = messages[-MAX_HISTORY:]
-    is_v = _is_vision(messages)
+    is_v     = _is_vision(messages)
+
     result = _call({
-        "model": MODEL_VISION if is_v else MODEL_TEXT,
-        "messages": _sanitize(messages),
+        "model":       MODEL_VISION if is_v else MODEL_TEXT,
+        "messages":    _sanitize(messages),
         "temperature": 0.35,
-        "max_tokens": MAX_TOKENS,
+        "max_tokens":  MAX_TOKENS,
     })
-    return result.strip() if result else "⚠️ LLM could not generate a response."
+    return result.strip() if result else ""

@@ -1,20 +1,22 @@
-# backend/rag/vector_store.py
 """
-Vector store with per-user, per-session storage.
-Files stored at: database/vector_db/{user_id}/{session_id}/vectors.pkl
+vector_store.py — Per-user, per-session FAISS vector store.
+
+Storage layout:
+  database/vector_db/<user_id>/<session_id>/vectors.pkl
+
+Each session has its own isolated store. Loading a previous session
+automatically restores its vectors (including all uploaded files).
+
+New: search_documents_by_source() — filter search to a single document.
 """
 
 import os
 import pickle
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional
 
 import faiss
 import numpy as np
 
-# ============================================================
-# 🔹 CONFIGURATION
-# Base: <project_root>/database/vector_db/<user_id>/<session_id>/vectors.pkl
-# ============================================================
 
 def _project_root() -> str:
     current = os.path.abspath(os.path.dirname(__file__))
@@ -25,6 +27,7 @@ def _project_root() -> str:
         current = os.path.dirname(current)
     return os.path.abspath(os.path.join(os.path.dirname(__file__), "../.."))
 
+
 VECTOR_DB_BASE = os.path.join(_project_root(), "database", "vector_db")
 os.makedirs(VECTOR_DB_BASE, exist_ok=True)
 
@@ -34,14 +37,10 @@ EMBED_DIM = 384
 def _parse_namespace(namespace: str):
     """
     namespace is '{user_id}_{session_id}'.
-    Split on first underscore sequence that separates a UUID from UUID.
-    Since both user_id and session_id are UUIDs (contain hyphens), split on first '_' after UUID pattern.
+    Both UUIDs are 36 chars. Split at position 37.
     """
-    # UUIDs are 36 chars with hyphens. user_id is first 36 chars if UUID.
-    # Robust: split at position 36 (UUID length) + 1 underscore
     if len(namespace) > 37 and namespace[36] == "_":
         return namespace[:36], namespace[37:]
-    # fallback: split on first underscore
     parts = namespace.split("_", 1)
     return (parts[0], parts[1]) if len(parts) == 2 else (namespace, "default")
 
@@ -57,9 +56,15 @@ def vector_store_path(namespace: str) -> str:
     return os.path.join(_store_dir(namespace), "vectors.pkl")
 
 
-# ============================================================
-# ⚡ LOAD OR CREATE STORE (COSINE SIMILARITY)
-# ============================================================
+# ── Load or create ───────────────────────────────────────────────────────────
+
+def _empty_store() -> Dict[str, Any]:
+    return {
+        "index": faiss.IndexFlatIP(EMBED_DIM),
+        "texts": [],
+        "metadatas": [],
+    }
+
 
 def get_vector_store(namespace: str) -> Dict[str, Any]:
     path = vector_store_path(namespace)
@@ -67,38 +72,28 @@ def get_vector_store(namespace: str) -> Dict[str, Any]:
         try:
             with open(path, "rb") as f:
                 store = pickle.load(f)
-            if not isinstance(store, dict):
+            if not isinstance(store, dict) or "index" not in store:
                 raise ValueError("Invalid store format")
-            # Ensure required keys exist
-            if "index" not in store:
-                raise ValueError("Missing index")
+            # Ensure all keys exist
+            store.setdefault("texts", [])
+            store.setdefault("metadatas", [])
             return store
         except Exception as e:
-            print("❌ Corrupted store, recreating:", e)
-
-    index = faiss.IndexFlatIP(EMBED_DIM)
-    return {
-        "index": index,
-        "texts": [],
-        "metadatas": [],
-    }
+            print("❌ Corrupted vector store, recreating:", e)
+    return _empty_store()
 
 
-# ============================================================
-# 💾 SAVE STORE
-# ============================================================
+# ── Save ─────────────────────────────────────────────────────────────────────
 
 def save_vector_store(namespace: str, store: Dict[str, Any]):
     try:
         with open(vector_store_path(namespace), "wb") as f:
             pickle.dump(store, f)
     except Exception as e:
-        print("❌ Save error:", e)
+        print("❌ Save vector store error:", e)
 
 
-# ============================================================
-# 🗑️ DELETE STORE
-# ============================================================
+# ── Delete ───────────────────────────────────────────────────────────────────
 
 def delete_vector_store(namespace: str):
     path = vector_store_path(namespace)
@@ -109,9 +104,7 @@ def delete_vector_store(namespace: str):
             print("❌ Delete vector store error:", e)
 
 
-# ============================================================
-# 🔧 NORMALIZE (for cosine similarity with IndexFlatIP)
-# ============================================================
+# ── Normalize (cosine sim via IndexFlatIP) ───────────────────────────────────
 
 def normalize(vectors: np.ndarray) -> np.ndarray:
     norms = np.linalg.norm(vectors, axis=1, keepdims=True)
@@ -119,11 +112,13 @@ def normalize(vectors: np.ndarray) -> np.ndarray:
     return vectors / norms
 
 
-# ============================================================
-# 🚀 ADD DOCUMENTS
-# ============================================================
+# ── Add documents ─────────────────────────────────────────────────────────────
 
 def add_documents(namespace: str, texts: List[str], metadatas: List[Dict[str, Any]]):
+    """
+    Embed and add documents to the namespace's vector store.
+    Metadata MUST include 'source' for per-document filtering.
+    """
     from backend.rag.embedder import embed_text
 
     if not texts or not metadatas:
@@ -154,7 +149,7 @@ def add_documents(namespace: str, texts: List[str], metadatas: List[Dict[str, An
         return
 
     if embeddings.ndim != 2 or embeddings.shape[1] != EMBED_DIM:
-        print("❌ Dimension mismatch")
+        print(f"❌ Dimension mismatch: got {embeddings.shape}, expected (n, {EMBED_DIM})")
         return
 
     try:
@@ -168,15 +163,14 @@ def add_documents(namespace: str, texts: List[str], metadatas: List[Dict[str, An
     save_vector_store(namespace, store)
 
 
-# ============================================================
-# 🔍 SEARCH WITH METADATA
-# ============================================================
+# ── Search (global) ──────────────────────────────────────────────────────────
 
 def search_documents_with_metadata(
     namespace: str,
     query_embedding: List[float],
     top_k: int = 5,
 ) -> List[Dict[str, Any]]:
+    """Search all documents in a session's namespace."""
     store = get_vector_store(namespace)
     if store["index"].ntotal == 0:
         return []
@@ -184,7 +178,8 @@ def search_documents_with_metadata(
     try:
         query_np = np.array(query_embedding, dtype="float32").reshape(1, -1)
         query_np = normalize(query_np)
-        scores, indices = store["index"].search(query_np, min(top_k * 2, store["index"].ntotal))
+        k = min(top_k * 2, store["index"].ntotal)
+        scores, indices = store["index"].search(query_np, k)
     except Exception as e:
         print("❌ Search error:", e)
         return []
@@ -193,17 +188,16 @@ def search_documents_with_metadata(
     for score, idx in zip(scores[0], indices[0]):
         if idx < 0 or idx >= len(store["texts"]):
             continue
-        if score < 0.2:
+        if score < 0.15:
             continue
         results.append({
             "text": store["texts"][idx],
-            "metadata": store["metadatas"][idx],
+            "metadata": store["metadatas"][idx] if idx < len(store["metadatas"]) else {},
             "score": float(score),
         })
 
+    # Sort by score, deduplicate
     results.sort(key=lambda x: x["score"], reverse=True)
-
-    # Remove duplicates
     seen = set()
     final = []
     for r in results:
@@ -215,3 +209,78 @@ def search_documents_with_metadata(
             break
 
     return final
+
+
+# ── Search (per source / document) ──────────────────────────────────────────
+
+def search_documents_by_source(
+    namespace: str,
+    query_embedding: List[float],
+    source_name: str,
+    top_k: int = 6,
+) -> List[Dict[str, Any]]:
+    """
+    Search only chunks that belong to a specific source document.
+    Falls back to global search if source not found.
+    """
+    store = get_vector_store(namespace)
+    if store["index"].ntotal == 0:
+        return []
+
+    # Find indices that belong to the target source
+    source_indices = [
+        i for i, m in enumerate(store["metadatas"])
+        if isinstance(m, dict) and m.get("source", "").lower() == source_name.lower()
+    ]
+
+    if not source_indices:
+        # Source not found — fall back to global search
+        return search_documents_with_metadata(namespace, query_embedding, top_k)
+
+    # Retrieve all candidate results
+    try:
+        query_np = np.array(query_embedding, dtype="float32").reshape(1, -1)
+        query_np = normalize(query_np)
+        k = min(store["index"].ntotal, max(top_k * 4, 20))
+        scores, indices = store["index"].search(query_np, k)
+    except Exception as e:
+        print("❌ Source search error:", e)
+        return []
+
+    source_set = set(source_indices)
+    results = []
+    for score, idx in zip(scores[0], indices[0]):
+        if idx < 0 or idx not in source_set:
+            continue
+        if score < 0.10:
+            continue
+        results.append({
+            "text": store["texts"][idx],
+            "metadata": store["metadatas"][idx] if idx < len(store["metadatas"]) else {},
+            "score": float(score),
+        })
+
+    results.sort(key=lambda x: x["score"], reverse=True)
+    seen = set()
+    final = []
+    for r in results:
+        if r["text"] in seen:
+            continue
+        seen.add(r["text"])
+        final.append(r)
+        if len(final) >= top_k:
+            break
+
+    return final
+
+
+# ── List sources in a namespace ──────────────────────────────────────────────
+
+def list_sources(namespace: str) -> List[str]:
+    """Return all unique source document names in this namespace."""
+    store = get_vector_store(namespace)
+    sources = set()
+    for m in store.get("metadatas", []):
+        if isinstance(m, dict) and m.get("source"):
+            sources.add(m["source"])
+    return sorted(sources)
