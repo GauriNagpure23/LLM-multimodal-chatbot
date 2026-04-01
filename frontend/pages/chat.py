@@ -1,15 +1,19 @@
+# frontend/pages/chat.py
 """
-chat.py  —  Main chat page: Login → Chat / QnA / NL2SQL
-Fixes:
-  - Fast login (no spinner delay)
-  - Summarize button in NL2SQL mode
-  - Multi-file upload for both QnA and SQL
-  - Broader file type support (pptx, ppt, chm, txt, etc.)
-  - Faster indexing via parallel embedding
-  - Faster answer generation
+chat.py — Frontend: calls FastAPI backend. All logic is in the API.
+
+After every answer (in all modes), auto-generates a standalone question
+and a concise answer summary. These are displayed BELOW each response
+(never inside another expander to avoid Streamlit's nesting restriction).
+
+Standalone questions are automatically stored in standalone.db and
+used as memory context for subsequent questions.
 """
 
-import sys, os, json
+import sys
+import os
+import json
+import requests
 import streamlit as st
 import pandas as pd
 from dotenv import load_dotenv
@@ -23,47 +27,66 @@ st.set_page_config(
 
 load_dotenv()
 
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../../")))
+# ── Backend URL ───────────────────────────────────────────────────────────────
+API_BASE = os.getenv("API_BASE_URL", "http://localhost:8000")
 
-from database.db_manager import init_all_dbs, create_user, validate_user
-from auth.password_utils import validate_password
-from backend.core.chat_history_manager import (
-    create_session, get_sessions, get_chat_history,
-    save_message, delete_session, update_session_title,
-    save_file_memory, get_file_memory, save_summary,
-)
-from backend.llm.groq_client import generate_chat_response
-from backend.sql.nl2sql import run_nl2sql_pipeline, generate_sql_summary_all
-from backend.rag.rag_pipeline import (
-    process_document, answer_from_documents, summarize_documents
-)
-from backend.rag.vector_store import get_vector_store
-from backend.core.document_loader import load_document, chunk_text
-from backend.core.voice_handler import transcribe_groq
+# ── Accepted file types ───────────────────────────────────────────────────────
+ACCEPTED_TYPES = [
+    "pdf", "csv", "txt", "md", "docx", "doc",
+    "pptx", "ppt", "odt",
+    "xlsx", "xls",
+    "db", "sqlite",
+    "png", "jpg", "jpeg", "webp",
+    "msg", "eml", "chm",
+]
 
-# ── Init DB once (cached — instant after first run) ──────────
-@st.cache_resource(show_spinner=False)
-def _init():
-    init_all_dbs()
-
-_init()
-
-# ── CSS ───────────────────────────────────────────────────────
+# ── CSS ───────────────────────────────────────────────────────────────────────
 st.markdown("""
 <style>
-.confidence-bar  { height:6px; border-radius:3px; background:#e0e0e0; margin-top:4px; }
+.confidence-bar { height:6px; border-radius:3px; background:#e0e0e0; margin-top:4px; }
 .confidence-fill { height:100%; border-radius:3px; }
-.source-chip     { display:inline-block; background:#f0f4ff; border:1px solid #c7d2fe;
-                   border-radius:12px; padding:2px 10px; font-size:12px; margin:2px; color:#4338ca; }
-.sql-badge       { background:#ecfdf5; border:1px solid #6ee7b7; border-radius:8px;
-                   padding:2px 8px; font-size:11px; color:#065f46; margin-left:6px; }
+.source-chip {
+    display:inline-block; background:#f0f4ff; border:1px solid #c7d2fe;
+    border-radius:12px; padding:2px 10px; font-size:12px; margin:2px; color:#4338ca;
+}
+.sql-badge {
+    background:#ecfdf5; border:1px solid #6ee7b7; border-radius:8px;
+    padding:2px 8px; font-size:11px; color:#065f46; margin-left:6px;
+}
+.standalone-box {
+    background: #f8f9ff;
+    border-left: 3px solid #6366f1;
+    border-radius: 6px;
+    padding: 10px 14px;
+    margin-top: 8px;
+    font-size: 13px;
+    color: #374151;
+}
+.summary-box {
+    background: #f0fdf4;
+    border-left: 3px solid #22c55e;
+    border-radius: 6px;
+    padding: 10px 14px;
+    margin-top: 6px;
+    font-size: 13px;
+    color: #374151;
+}
+.standalone-section {
+    margin-top: 10px;
+    padding: 8px 12px;
+    background: #fafafa;
+    border: 1px solid #e5e7eb;
+    border-radius: 8px;
+}
 </style>
 """, unsafe_allow_html=True)
 
-# ── Session-state defaults ────────────────────────────────────
+# ── Session-state defaults ────────────────────────────────────────────────────
 DEFAULTS = {
     "page": "login",
     "user_id": None,
+    "token": None,
+    "username": None,
     "session_id": None,
     "history_cache": [],
     "sql_history": [],
@@ -74,9 +97,34 @@ for k, v in DEFAULTS.items():
     if k not in st.session_state:
         st.session_state[k] = v
 
-# ═══════════════════════════════════════════════════════════════
+# ── API helpers ───────────────────────────────────────────────────────────────
+def _headers():
+    return {"Authorization": f"Bearer {st.session_state.token}"}
+
+
+def _api(method: str, path: str, **kwargs):
+    try:
+        url = f"{API_BASE}{path}"
+        r = getattr(requests, method)(url, headers=_headers(), timeout=60, **kwargs)
+        if r.status_code == 401:
+            st.session_state.clear()
+            st.error("Session expired. Please login again.")
+            st.rerun()
+        return r
+    except requests.ConnectionError:
+        st.error(
+            f"⚠️ Cannot connect to backend at {API_BASE}. "
+            "Make sure the backend is running: `uvicorn backend.main:app --reload`"
+        )
+        return None
+    except Exception as e:
+        st.error(f"API error: {e}")
+        return None
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
 # AUTH PAGES
-# ═══════════════════════════════════════════════════════════════
+# ═══════════════════════════════════════════════════════════════════════════════
 
 def login_page():
     col = st.columns([1, 2, 1])[1]
@@ -85,23 +133,42 @@ def login_page():
         username = st.text_input("Username", key="li_user")
         password = st.text_input("Password", type="password", key="li_pass")
         c1, c2 = st.columns(2)
-
         if c1.button("Login", use_container_width=True):
             if not username or not password:
                 st.error("Please fill in all fields.")
             else:
-                uid = validate_user(username, password)
-                if uid:
-                    st.session_state.user_id = uid
-                    st.session_state.session_id = create_session(uid)
-                    st.session_state.history_cache = []
-                    st.session_state.sql_history = []
-                    st.session_state.indexed_files = set()
-                    st.session_state.page = "chat"
-                    st.rerun()
-                else:
-                    st.error("Invalid username or password.")
-
+                try:
+                    r = requests.post(
+                        f"{API_BASE}/auth/login",
+                        json={"username": username, "password": password},
+                        timeout=15,
+                    )
+                    if r.status_code == 200:
+                        data = r.json()
+                        st.session_state.token = data["token"]
+                        st.session_state.user_id = data["user_id"]
+                        st.session_state.username = username  # store for display
+                        r2 = requests.post(
+                            f"{API_BASE}/sessions/new",
+                            json={"title": "New Chat"},
+                            headers={"Authorization": f"Bearer {data['token']}"},
+                            timeout=15,
+                        )
+                        if r2.status_code == 200:
+                            st.session_state.session_id = r2.json()["session_id"]
+                            st.session_state.history_cache = []
+                            st.session_state.sql_history = []
+                            st.session_state.indexed_files = set()
+                            st.session_state.page = "chat"
+                            st.rerun()
+                    else:
+                        st.error(r.json().get("detail", "Login failed"))
+                except requests.ConnectionError:
+                    st.error(
+                        f"⚠️ Cannot connect to backend at {API_BASE}. "
+                        "Please start the backend first:\n\n"
+                        "`uvicorn backend.main:app --reload`"
+                    )
         if c2.button("Register →", use_container_width=True):
             st.session_state.page = "register"
             st.rerun()
@@ -112,77 +179,58 @@ def register_page():
     with col:
         st.markdown("## 📝 Create Account")
         username = st.text_input("Username (min 3 chars)", key="reg_user")
-        email    = st.text_input("Email (optional)", key="reg_email")
+        email = st.text_input("Email (optional)", key="reg_email")
         password = st.text_input("Password", type="password", key="reg_pass")
         st.caption("Min 8 chars · uppercase · lowercase · digit · special (@$!%*?&_#^)")
         c1, c2 = st.columns(2)
-
         if c1.button("Register", use_container_width=True):
             if not username or not password:
                 st.error("Username and password are required.")
-            elif len(username.strip()) < 3:
-                st.error("Username must be at least 3 characters.")
             else:
-                valid, msg = validate_password(password)
-                if not valid:
-                    st.error(msg)
-                else:
-                    from auth.auth_handler import register_user
-                    res = register_user(username.strip(), email.strip() or None, password)
-                    if "error" in res:
-                        st.error(res["error"])
-                    else:
+                try:
+                    r = requests.post(
+                        f"{API_BASE}/auth/register",
+                        json={"username": username, "email": email or None, "password": password},
+                        timeout=15,
+                    )
+                    if r.status_code == 200:
                         st.success("Account created! Please login.")
                         st.session_state.page = "login"
                         st.rerun()
-
+                    else:
+                        st.error(r.json().get("detail", "Registration failed"))
+                except requests.ConnectionError:
+                    st.error(
+                        f"⚠️ Cannot connect to backend at {API_BASE}. "
+                        "Please start the backend first:\n\n"
+                        "`uvicorn backend.main:app --reload`"
+                    )
         if c2.button("← Back to Login", use_container_width=True):
             st.session_state.page = "login"
             st.rerun()
 
-# ═══════════════════════════════════════════════════════════════
-# HELPER FUNCTIONS
-# ═══════════════════════════════════════════════════════════════
 
-# Supported file types — covers everything
-ACCEPTED_TYPES = [
-    "pdf", "csv", "txt", "md", "docx", "doc",
-    "pptx", "ppt",          # ← NEW
-    "odt",
-    "xlsx", "xls",
-    "db", "sqlite",
-    "png", "jpg", "jpeg", "webp",
-    "msg", "eml",
-    "chm",                  # ← NEW
-]
+# ═══════════════════════════════════════════════════════════════════════════════
+# HELPERS
+# ═══════════════════════════════════════════════════════════════════════════════
 
-
-def _index_file(file_obj, user_id, session_id) -> bool:
-    """
-    Load + index one file. Idempotent — skips already-indexed files.
-    Returns True if newly indexed.
-    """
+def _index_file(file_obj) -> bool:
     fname = file_obj.name
     if fname in st.session_state.indexed_files:
         return False
-
-    # Save raw bytes for SQL access
-    save_file_memory(session_id, user_id, fname, file_obj.getvalue())
-
-    # Parse document
-    doc  = load_document(file_obj, user_id, session_id)
-    text = doc.get("text", "")
-    imgs = doc.get("image_bytes", [])
-
-    if text or imgs:
-        process_document(
-            text, user_id, session_id,
-            image_bytes_list=imgs, source_name=fname,
-        )
+    session_id = st.session_state.session_id
+    mode = st.session_state.mode
+    endpoint = "/nl2sql/upload" if mode == "NL2SQL" else "/rag/upload"
+    r = _api(
+        "post", endpoint,
+        data={"session_id": session_id},
+        files={"file": (fname, file_obj.getvalue(), "application/octet-stream")},
+    )
+    if r and r.status_code == 200:
         st.session_state.indexed_files.add(fname)
         return True
-
-    st.warning(f"Could not extract content from {fname}")
+    elif r:
+        st.warning(f"Upload failed for {fname}: {r.json().get('detail', 'Unknown error')}")
     return False
 
 
@@ -197,21 +245,59 @@ def _confidence_bar(score: float):
     )
 
 
+def _render_standalone_summary(standalone_question: str, answer_summary: str, key_suffix: str = ""):
+    """
+    Render the auto-generated standalone question and answer summary.
+
+    IMPORTANT: This function must NEVER be called inside another st.expander()
+    block. Streamlit does not allow nested expanders and will raise:
+        StreamlitAPIException: Expanders may not be nested inside other expanders.
+    """
+    if not standalone_question and not answer_summary:
+        return
+
+    # ✅ FIX: Removed unsupported "key" argument
+    with st.expander("💡 Standalone Question & Answer Summary", expanded=False):
+        if standalone_question:
+            st.markdown(
+                f'<div class="standalone-box">'
+                f'<strong>🔍 Standalone Question:</strong><br>{standalone_question}'
+                f'</div>',
+                unsafe_allow_html=True,
+            )
+        if answer_summary:
+            st.markdown(
+                f'<div class="summary-box">'
+                f'<strong>📝 Answer Summary:</strong><br>{answer_summary}'
+                f'</div>',
+                unsafe_allow_html=True,
+            )
+
+
 def _render_sql_result(res: dict, idx: int):
+    """
+    Render one NL2SQL result card.
+
+    NOTE: The standalone summary is rendered OUTSIDE this expander
+    (in the calling code below) to avoid the nested expander error.
+    """
     with st.expander(
-        f"🗂️ Query {idx+1}: {res.get('question','')[:60]}",
+        f"🗂️ Query {idx+1}: {res.get('question', '')[:60]}",
         expanded=(idx == len(st.session_state.sql_history) - 1),
     ):
-        sql     = res.get("sql", "")
-        rows    = res.get("rows", [])
-        cols    = res.get("columns", [])
+        sql = res.get("sql", "")
+        rows = res.get("rows", [])
+        cols = res.get("columns", [])
         summary = res.get("summary", "")
-        answer  = res.get("answer", "")
-        error   = res.get("error", "")
+        answer = res.get("answer", "")
+        error = res.get("error", "")
         n_tables = res.get("tables_loaded", 0)
 
         if n_tables:
-            st.markdown(f"<span class='sql-badge'>📁 {n_tables} table(s) loaded</span>", unsafe_allow_html=True)
+            st.markdown(
+                f"<span class='sql-badge'>📁 {n_tables} table(s) loaded</span>",
+                unsafe_allow_html=True,
+            )
 
         if error:
             st.error(error)
@@ -219,20 +305,23 @@ def _render_sql_result(res: dict, idx: int):
 
         if answer:
             st.markdown(f"**Answer:** {answer}")
-
         if sql:
             st.code(sql, language="sql")
-
         if rows:
             df = pd.DataFrame(rows, columns=cols)
             st.dataframe(df, use_container_width=True)
-
         if summary:
             st.markdown("**📊 Insights:**")
             st.markdown(summary)
-
         if not rows and not error:
             st.info("No results returned for this query.")
+
+    # ── Standalone rendered OUTSIDE the expander (fixes nested expander error) ──
+    _render_standalone_summary(
+        res.get("standalone_question", ""),
+        res.get("answer_summary", ""),
+        key_suffix=f"sql_{idx}",
+    )
 
 
 def _voice_input(key_suffix: str) -> str:
@@ -245,95 +334,70 @@ def _voice_input(key_suffix: str) -> str:
             format="wav",
         )
         if audio and audio.get("bytes"):
-            with st.spinner("Transcribing…"):
-                text = transcribe_groq(audio["bytes"], filename="audio.wav")
-            if text:
-                st.success(f"🎤 Heard: *{text}*")
-                return text
+            r = _api(
+                "post", "/voice/transcribe",
+                files={"file": ("audio.wav", audio["bytes"], "audio/wav")},
+            )
+            if r and r.status_code == 200:
+                text = r.json().get("transcription", "")
+                if text:
+                    st.success(f"🎤 Heard: *{text}*")
+                    return text
     except ImportError:
-        pass  # mic recorder not installed — silently skip
+        pass
     except Exception as e:
         st.warning(f"Voice error: {e}")
     return ""
 
 
-def _summarize_session(session_id, user_id, mode="Chat"):
-    """Summarize chat history or documents depending on mode."""
-    if mode == "NL2SQL":
-        with st.spinner("Generating data summary…"):
-            summary = generate_sql_summary_all(session_id, user_id)
-        st.markdown(summary)
-        return
+def _summarize_session(session_id, mode="Chat"):
+    with st.spinner("Generating summary…"):
+        r = _api("post", "/summarize", json={"session_id": session_id, "mode": mode})
+        if r and r.status_code == 200:
+            data = r.json()
+            if data.get("topic"):
+                st.markdown(f"**Topic:** {data['topic']}")
+            st.markdown(data.get("summary", "No summary available."))
+        elif r:
+            st.error(r.json().get("detail", "Summary failed"))
 
-    if mode == "QnA":
-        with st.spinner("Summarizing documents…"):
-            summary = summarize_documents(session_id, user_id)
-        st.markdown(summary)
-        return
 
-    # Chat mode — summarize conversation
-    history = get_chat_history(session_id, user_id)
-    if not history:
-        st.warning("No chat history to summarize.")
-        return
-
-    convo = "\n".join(f"{m['role'].title()}: {m['content']}" for m in history)
-    prompt = f"""Summarize this conversation clearly.
-
-Conversation:
-{convo}
-
-Return JSON only:
-{{"standalone_question": "...", "summary": "..."}}"""
-
-    raw = generate_chat_response([{"role": "user", "content": prompt}])
-    try:
-        clean = raw.strip().lstrip("```json").lstrip("```").rstrip("```").strip()
-        data = json.loads(clean)
-        q = data.get("standalone_question", "")
-        s = data.get("summary", raw)
-    except Exception:
-        q, s = "", raw
-
-    if q:
-        st.markdown(f"**Topic:** {q}")
-    st.markdown(f"**Summary:** {s}")
-    save_summary(session_id, user_id, q, s)
-
-# ═══════════════════════════════════════════════════════════════
+# ═══════════════════════════════════════════════════════════════════════════════
 # MAIN CHAT PAGE
-# ═══════════════════════════════════════════════════════════════
+# ═══════════════════════════════════════════════════════════════════════════════
 
 def chat_page():
     user_id = st.session_state.user_id
-    if not user_id:
+    if not user_id or not st.session_state.token:
         st.session_state.page = "login"
         st.rerun()
 
     if not st.session_state.session_id:
-        st.session_state.session_id = create_session(user_id)
+        r = _api("post", "/sessions/new", json={"title": "New Chat"})
+        if r and r.status_code == 200:
+            st.session_state.session_id = r.json()["session_id"]
 
     session_id = st.session_state.session_id
 
-    # ── SIDEBAR ───────────────────────────────────────────────
+    # ── SIDEBAR ──────────────────────────────────────────────────────────────
     with st.sidebar:
         st.markdown("### 🧠 DocuMind.AI")
-
         if st.button("🚪 Logout", use_container_width=True):
             st.session_state.clear()
             st.rerun()
 
         if st.button("➕ New Chat", use_container_width=True):
-            sid = create_session(user_id)
-            st.session_state.session_id = sid
-            st.session_state.history_cache = []
-            st.session_state.sql_history = []
-            st.session_state.indexed_files = set()
-            st.rerun()
+            r = _api("post", "/sessions/new", json={"title": "New Chat"})
+            if r and r.status_code == 200:
+                sid = r.json()["session_id"]
+                st.session_state.session_id = sid
+                st.session_state.history_cache = []
+                st.session_state.sql_history = []
+                st.session_state.indexed_files = set()
+                st.rerun()
 
         st.divider()
 
-        # Mode selector
         mode = st.radio(
             "Mode",
             ["Chat", "QnA", "NL2SQL"],
@@ -342,26 +406,22 @@ def chat_page():
         )
         st.session_state.mode = mode
 
-        # File upload — shown for QnA and NL2SQL
         if mode in ("QnA", "NL2SQL"):
             st.divider()
             st.markdown("**📁 Upload files**")
-
             uploads = st.file_uploader(
-                "PDF, DOCX, PPTX, PPT, TXT, CHM, CSV, XLSX, images…",
+                "PDF, DOCX, PPTX, TXT, CSV, XLSX, PNG, images…",
                 accept_multiple_files=True,
                 type=ACCEPTED_TYPES,
                 key=f"uploader_{session_id}",
             )
-
             if uploads:
                 for f in uploads:
                     if f.name not in st.session_state.indexed_files:
-                        with st.spinner(f"Indexing {f.name}…"):
-                            _index_file(f, user_id, session_id)
-
+                        with st.spinner(f"Uploading {f.name}…"):
+                            _index_file(f)
             if st.session_state.indexed_files:
-                st.markdown("**✅ Indexed files:**")
+                st.markdown("**✅ Uploaded files:**")
                 for fn in st.session_state.indexed_files:
                     st.markdown(f"- {fn}")
 
@@ -369,128 +429,147 @@ def chat_page():
 
         # Session list
         st.markdown("**💬 Previous chats**")
-        sessions = get_sessions(user_id)
+        r = _api("get", "/sessions")
+        sessions = r.json().get("sessions", []) if r and r.status_code == 200 else []
         for sess in sessions:
-            sid   = sess["session_id"]
+            sid = sess["session_id"]
             title = (sess.get("title") or "New Chat")[:35]
             c1, c2 = st.columns([5, 1])
             if c1.button(title, key=f"sess_{sid}", use_container_width=True):
                 st.session_state.session_id = sid
-                st.session_state.history_cache = get_chat_history(sid, user_id)
+                r = _api("get", f"/sessions/{sid}/history")
+                st.session_state.history_cache = r.json().get("history", []) if r and r.status_code == 200 else []
                 st.session_state.sql_history = []
                 st.session_state.indexed_files = set()
+                r2 = _api("get", f"/rag/files/{sid}")
+                if r2 and r2.status_code == 200:
+                    st.session_state.indexed_files = set(r2.json().get("files", []))
                 st.rerun()
             if c2.button("🗑", key=f"del_{sid}"):
-                delete_session(sid, user_id)
+                _api("delete", f"/sessions/{sid}")
                 if st.session_state.session_id == sid:
-                    st.session_state.session_id = create_session(user_id)
-                    st.session_state.history_cache = []
-                st.rerun()
+                    r = _api("post", "/sessions/new", json={"title": "New Chat"})
+                    if r and r.status_code == 200:
+                        st.session_state.session_id = r.json()["session_id"]
+                        st.session_state.history_cache = []
+                    st.rerun()
 
-    # ── MAIN AREA ──────────────────────────────────────────────
+    # ── MAIN AREA ─────────────────────────────────────────────────────────────
     mode_emoji = {"Chat": "💬", "QnA": "📄", "NL2SQL": "🗃️"}
     mode_label = {"Chat": "Chat", "QnA": "Document QnA", "NL2SQL": "SQL Query"}
     st.markdown(f"## {mode_emoji[mode]} {mode_label[mode]}")
 
-    # Load history once
+    # Load history if empty
     if not st.session_state.history_cache:
-        st.session_state.history_cache = get_chat_history(session_id, user_id)
+        r = _api("get", f"/sessions/{session_id}/history")
+        st.session_state.history_cache = r.json().get("history", []) if r and r.status_code == 200 else []
 
-    # Render history
+    # ── Render history ────────────────────────────────────────────────────────
     if mode != "NL2SQL":
         for msg in st.session_state.history_cache:
             with st.chat_message(msg["role"]):
                 st.markdown(msg["content"])
     else:
+        # NL2SQL: render each result card + standalone OUTSIDE each card
         for i, res in enumerate(st.session_state.sql_history):
             _render_sql_result(res, i)
+            # NOTE: standalone is already rendered inside _render_sql_result
+            # OUTSIDE its own expander — no nesting occurs.
 
-    # ── Voice input ────────────────────────────────────────────
+    # ── Voice input ───────────────────────────────────────────────────────────
     voice_text = _voice_input(f"{mode}_{session_id}")
 
-    # ── Text input ─────────────────────────────────────────────
+    # ── Text input ────────────────────────────────────────────────────────────
     query = st.chat_input("Ask anything…") or voice_text
 
     if query:
-        # Auto-title session on first message
-        if len(st.session_state.history_cache) == 0:
-            update_session_title(session_id, user_id, query[:50])
 
-        # ── CHAT mode ─────────────────────────────────────────
+        # ── CHAT mode ─────────────────────────────────────────────────────────
         if mode == "Chat":
-            save_message(session_id, user_id, "user", query)
             st.session_state.history_cache.append({"role": "user", "content": query})
-
             with st.chat_message("user"):
                 st.markdown(query)
 
             with st.chat_message("assistant"):
                 with st.spinner("Thinking…"):
-                    messages = [
-                        {"role": "system", "content": (
-                            "You are a helpful, precise, and honest AI assistant. "
-                            "Never hallucinate. If you don't know, say so clearly."
-                        )},
-                        *st.session_state.history_cache[-10:],  # last 10 messages only
-                    ]
-                    response = generate_chat_response(messages)
+                    r = _api("post", "/chat", json={"session_id": session_id, "query": query})
+                if r and r.status_code == 200:
+                    data = r.json()
+                    response = data["response"]
+                    sq = data.get("standalone_question", "")
+                    ans_sum = data.get("answer_summary", "")
+                else:
+                    response = "⚠️ Error contacting backend."
+                    sq, ans_sum = "", ""
+
                 st.markdown(response)
 
-            save_message(session_id, user_id, "assistant", response)
+            # Standalone rendered OUTSIDE chat_message to avoid any future
+            # nesting issues and keep layout clean
+            _render_standalone_summary(sq, ans_sum, key_suffix=f"chat_{len(st.session_state.history_cache)}")
             st.session_state.history_cache.append({"role": "assistant", "content": response})
 
-        # ── QnA mode ──────────────────────────────────────────
+        # ── QnA mode ──────────────────────────────────────────────────────────
         elif mode == "QnA":
-            save_message(session_id, user_id, "user", query)
             st.session_state.history_cache.append({"role": "user", "content": query})
-
             with st.chat_message("user"):
                 st.markdown(query)
 
+            sq, ans_sum = "", ""
             with st.chat_message("assistant"):
-                namespace = f"{user_id}_{session_id}"
-                store = get_vector_store(namespace)
-
-                if store["index"].ntotal == 0 and not st.session_state.indexed_files:
+                if not st.session_state.indexed_files:
                     response = "⚠️ Please upload a document first using the sidebar."
                     st.markdown(response)
                 else:
                     with st.spinner("Searching documents…"):
-                        result = answer_from_documents(query, session_id, user_id)
-                    response = result.get("answer", "Could not find an answer.")
-                    st.markdown(response)
-                    _confidence_bar(result.get("confidence", 0.5))
+                        r = _api("post", "/rag/query", json={"session_id": session_id, "query": query})
+                    if r and r.status_code == 200:
+                        data = r.json()
+                        response = data["answer"]
+                        sq = data.get("standalone_question", "")
+                        ans_sum = data.get("answer_summary", "")
+                        st.markdown(response)
+                        _confidence_bar(data.get("confidence", 0.5))
+                        srcs = data.get("sources", [])
+                        if srcs:
+                            st.markdown(
+                                "**Sources:** " + " ".join(
+                                    f'<span class="source-chip">{s}</span>' for s in srcs
+                                ),
+                                unsafe_allow_html=True,
+                            )
+                    else:
+                        response = f"⚠️ {r.json().get('detail', 'Error') if r else 'Backend error'}"
+                        st.markdown(response)
 
-                    srcs = result.get("sources", [])
-                    if srcs:
-                        st.markdown(
-                            "**Sources:** " + " ".join(
-                                f'<span class="source-chip">{s}</span>' for s in srcs
-                            ),
-                            unsafe_allow_html=True,
-                        )
-
-            save_message(session_id, user_id, "assistant", response)
+            # Standalone rendered OUTSIDE chat_message block
+            _render_standalone_summary(sq, ans_sum, key_suffix=f"qna_{len(st.session_state.history_cache)}")
             st.session_state.history_cache.append({"role": "assistant", "content": response})
 
-        # ── NL2SQL mode ────────────────────────────────────────
+        # ── NL2SQL mode ───────────────────────────────────────────────────────
         elif mode == "NL2SQL":
-            with st.spinner("Generating SQL and querying data…"):
-                result = run_nl2sql_pipeline(query, session_id, user_id)
-            result["question"] = query
-            st.session_state.sql_history.append(result)
+            if not st.session_state.indexed_files:
+                st.warning("⚠️ Please upload a CSV or Excel file first.")
+            else:
+                with st.spinner("Generating SQL and querying data…"):
+                    r = _api("post", "/nl2sql/query", json={"session_id": session_id, "query": query})
+                if r and r.status_code == 200:
+                    result = r.json()
+                    result["question"] = query
+                    st.session_state.sql_history.append(result)
+                else:
+                    error_msg = r.json().get("detail", "Error") if r else "Backend error"
+                    st.session_state.sql_history.append({
+                        "question": query,
+                        "error": error_msg,
+                        "answer": "", "sql": "", "rows": [], "columns": [],
+                        "standalone_question": "", "answer_summary": "",
+                    })
+                st.rerun()
 
-            save_message(session_id, user_id, "user", query)
-            answer_text = result.get("error") or result.get("answer", "")
-            save_message(
-                session_id, user_id, "assistant",
-                f"SQL: {result.get('sql', '')}\n\n{answer_text}",
-            )
-            st.rerun()
-
-    # ── Summarize button — ALL modes ───────────────────────────
+    # ── Summarize button ──────────────────────────────────────────────────────
     st.divider()
-    col_sum, col_clear = st.columns([3, 1])
+    col_sum, _ = st.columns([3, 1])
 
     has_content = (
         st.session_state.history_cache or
@@ -501,19 +580,19 @@ def chat_page():
     if has_content:
         with col_sum:
             btn_label = {
-                "Chat":   "📝 Summarize Chat",
-                "QnA":    "📝 Summarize Documents",
+                "Chat": "📝 Summarize Chat",
+                "QnA": "📝 Summarize Documents",
                 "NL2SQL": "📊 Summarize Data",
             }[mode]
             if st.button(btn_label, use_container_width=True):
-                _summarize_session(session_id, user_id, mode)
+                _summarize_session(session_id, mode)
 
-# ═══════════════════════════════════════════════════════════════
+
+# ═══════════════════════════════════════════════════════════════════════════════
 # ROUTER
-# ═══════════════════════════════════════════════════════════════
+# ═══════════════════════════════════════════════════════════════════════════════
 
 page = st.session_state.page
-
 if page == "login":
     login_page()
 elif page == "register":

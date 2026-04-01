@@ -1,29 +1,55 @@
+# backend/rag/rag_pipeline.py
 """
-rag_pipeline.py  —  Fast RAG pipeline with parallel embedding + caching
+rag_pipeline.py — Core RAG functions used by main.py
+
+Exports:
+    process_document(text, user_id, session_id, image_bytes_list=None, source_name=None) -> bool
+    answer_from_documents(query, session_id, user_id) -> dict
+    summarize_documents(session_id, user_id) -> str
+    generate_standalone_and_summary(user_question, assistant_answer, session_id, user_id, mode) -> dict
 """
 
-import concurrent.futures
+import io
+import json
 from typing import List, Optional
-from backend.rag.chunking import chunk_text
-from backend.rag.embedder import embed_text
-from backend.rag.vector_store import (
-    add_documents,
-    get_vector_store,
-    save_vector_store,
-    search_documents_with_metadata,
-)
+
+from backend.rag.vector_store import add_documents, search_documents_with_metadata, get_vector_store
+from backend.rag.embedder import embed_text, embed_image
+from backend.core.chat_history_manager import get_chat_history, save_summary
 from backend.llm.groq_client import generate_chat_response
-from backend.core.chat_history_manager import get_last_messages
-from frontend.utils.confidence_score import calculate_confidence
-import numpy as np
 
-# ── Config ────────────────────────────────────────────────────
-TOP_K = 5
-MIN_CHUNK_LEN = 40
-BATCH_SIZE = 64           # embed in large batches for speed
-MAX_CONTEXT_CHARS = 6000  # truncate context to avoid token limits
+# ── Import standalone manager ──────────────────────────────────────────────
+from backend.core.standalone_manager import (
+    generate_and_store_standalone,
+    get_standalone_context,
+)
 
-# ── Indexing ──────────────────────────────────────────────────
+import re
+
+
+def _chunk_text(text: str, chunk_size: int = 800, overlap: int = 150) -> List[str]:
+    if not text:
+        return []
+    text = re.sub(r"\s+", " ", text).strip()
+    chunks = []
+    start = 0
+    text_len = len(text)
+    while start < text_len:
+        end = min(start + chunk_size, text_len)
+        chunk = text[start:end]
+        last_period = chunk.rfind(".")
+        if last_period != -1 and last_period > (chunk_size // 4):
+            chunk = chunk[:last_period + 1]
+        chunk = chunk.strip()
+        if chunk and len(chunk) >= 40:
+            chunks.append(chunk)
+        start += (chunk_size - overlap)
+    return chunks
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# 1. PROCESS DOCUMENT — chunk + embed + store
+# ──────────────────────────────────────────────────────────────────────────────
 
 def process_document(
     text: str,
@@ -33,210 +59,207 @@ def process_document(
     source_name: str = "document",
 ) -> bool:
     """
-    Chunk → embed (batch) → store. Returns True on success.
-    Uses the composite namespace user_id + session_id so documents are
-    per-user and per-session.
+    Chunk text (and optionally embed images) and add them to the vector store.
+    Returns True if at least one chunk was indexed.
     """
     namespace = f"{user_id}_{session_id}"
+    indexed = False
 
-    # ── Text chunks ───────────────────────────────────────────
-    chunks = chunk_text(text) if text and len(text.strip()) > 20 else []
+    # ── Text chunks ───────────────────────────────────────────────────────────
+    if text and text.strip():
+        chunks = _chunk_text(text)
+        if chunks:
+            metadatas = [
+                {"source": source_name, "chunk_index": i, "type": "text"}
+                for i in range(len(chunks))
+            ]
+            try:
+                add_documents(namespace, chunks, metadatas)
+                indexed = True
+                print(f"✅ Indexed {len(chunks)} text chunks from '{source_name}'")
+            except Exception as e:
+                print(f"❌ Text indexing error: {e}")
 
-    # Filter very short chunks
-    chunks = [c for c in chunks if len(c) >= MIN_CHUNK_LEN]
-
-    if not chunks:
-        print(f"⚠️ No usable chunks from {source_name}")
-        return False
-
-    metadatas = [{"source": source_name, "chunk": i} for i in range(len(chunks))]
-
-    # ── Batch embed + store ───────────────────────────────────
-    try:
-        # Embed in one large batch (much faster than one-by-one)
-        for start in range(0, len(chunks), BATCH_SIZE):
-            batch_texts = chunks[start : start + BATCH_SIZE]
-            batch_meta = metadatas[start : start + BATCH_SIZE]
-            add_documents(namespace, batch_texts, batch_meta)
-
-    except Exception as e:
-        print("❌ Indexing error:", e)
-        return False
-
-    # ── Vision descriptions (parallel) ───────────────────────
+    # ── Images ────────────────────────────────────────────────────────────────
     if image_bytes_list:
-        _index_images_parallel(image_bytes_list, namespace, source_name)
+        from PIL import Image
+        for idx, img_bytes in enumerate(image_bytes_list):
+            try:
+                img = Image.open(io.BytesIO(img_bytes)).convert("RGB")
+                emb = embed_image(img)
+                if not emb:
+                    continue
+                caption = f"[Image {idx+1} from {source_name}]"
+                add_documents(
+                    namespace,
+                    [caption],
+                    [{"source": source_name, "chunk_index": idx, "type": "image", "has_image": True}],
+                )
+                indexed = True
+            except Exception as e:
+                print(f"❌ Image indexing error (index {idx}): {e}")
 
-    print(f"✅ Indexed {len(chunks)} chunks from {source_name}")
-    return True
-
-
-def _index_images_parallel(image_bytes_list, namespace, source_name):
-    """Analyze images in parallel threads and add descriptions to the store."""
-    from backend.rag.vision_processor import analyze_image
-
-    def _analyze(args):
-        idx, img_bytes = args
-        try:
-            desc = analyze_image(img_bytes)
-            if desc and len(desc) >= MIN_CHUNK_LEN:
-                return desc, {"source": source_name, "chunk": f"img_{idx}", "type": "image"}
-        except Exception as e:
-            print(f"Vision analysis error (img {idx}):", e)
-        return None, None
-
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
-        results = list(ex.map(_analyze, enumerate(image_bytes_list[:10])))
-
-    img_texts, img_metas = [], []
-    for desc, meta in results:
-        if desc and meta:
-            img_texts.append(desc)
-            img_metas.append(meta)
-
-    if img_texts:
-        add_documents(namespace, img_texts, img_metas)
+    return indexed
 
 
-# ── Retrieval ─────────────────────────────────────────────────
+# ──────────────────────────────────────────────────────────────────────────────
+# 2. ANSWER FROM DOCUMENTS — retrieve + generate
+# ──────────────────────────────────────────────────────────────────────────────
 
-def answer_from_documents(
-    query: str,
-    session_id: str,
-    user_id: str,
-) -> dict:
+def answer_from_documents(query: str, session_id: str, user_id: str) -> dict:
     """
-    Retrieve relevant chunks → build prompt → call LLM.
-    Returns {answer, confidence, sources}.
+    Retrieve relevant chunks from the vector store and generate an answer.
+    Injects standalone memory context so the model never loses history.
+    Returns dict with keys: answer, confidence, sources
     """
     namespace = f"{user_id}_{session_id}"
-    store = get_vector_store(namespace)
 
-    if store["index"].ntotal == 0:
+    # Embed query
+    try:
+        query_embedding = embed_text(query, is_query=True)
+    except Exception as e:
+        print(f"❌ Query embedding error: {e}")
+        return {"answer": "⚠️ Could not embed query.", "confidence": 0.0, "sources": []}
+
+    # Retrieve relevant chunks
+    results = search_documents_with_metadata(namespace, query_embedding, top_k=5)
+    if not results:
         return {
-            "answer": "⚠️ No documents indexed yet. Please upload a file first.",
+            "answer": "I could not find relevant information in the uploaded documents. Please try rephrasing your question.",
             "confidence": 0.0,
             "sources": [],
         }
 
-    # ── Embed query (fast, single vector) ────────────────────
-    try:
-        q_emb = embed_text(query, is_query=True)
-        if not q_emb:
-            raise ValueError("Empty embedding")
-    except Exception as e:
-        return {"answer": f"Embedding error: {e}", "confidence": 0.1, "sources": []}
-
-    # ── Retrieve top-K ────────────────────────────────────────
-    results = search_documents_with_metadata(namespace, q_emb, top_k=TOP_K)
-
-    if not results:
-        return {
-            "answer": "I could not find relevant information in the uploaded documents.",
-            "confidence": 0.15,
-            "sources": [],
-        }
-
-    # ── Build context ─────────────────────────────────────────
     context_parts = []
-    sources = set()
-    total_chars = 0
-
+    sources = []
     for r in results:
-        chunk = r["text"]
+        context_parts.append(r["text"])
         src = r.get("metadata", {}).get("source", "document")
-        sources.add(src)
-        if total_chars + len(chunk) > MAX_CONTEXT_CHARS:
-            break
-        context_parts.append(f"[Source: {src}]\n{chunk}")
-        total_chars += len(chunk)
+        if src not in sources:
+            sources.append(src)
 
     context = "\n\n---\n\n".join(context_parts)
+    confidence = float(results[0].get("score", 0.5)) if results else 0.0
 
-    # ── Recent chat history ───────────────────────────────────
-    history = get_last_messages(session_id, user_id, limit=4)
-    history_text = ""
+    # ── Inject standalone memory (so previous sessions are remembered) ────────
+    standalone_ctx = get_standalone_context(session_id)
+
+    # Load recent chat history for follow-up context
+    history = get_chat_history(session_id, user_id)
+    history_str = ""
     if history:
-        history_text = "\n".join(
-            f"{m['role'].title()}: {m['content']}" for m in history
+        recent = history[-6:]
+        history_str = "\n".join(
+            f"{m['role'].title()}: {m['content']}" for m in recent
         )
 
-    # ── Prompt ────────────────────────────────────────────────
-    system = (
-        "You are a precise document QA assistant. "
-        "Answer ONLY from the provided document context. "
-        "If the answer is not in the context, say 'I couldn't find that in the documents.' "
-        "Be concise and cite the source when possible."
-    )
+    prompt = f"""You are an expert document analysis assistant. Answer the user's question strictly based on the provided document context.
 
-    # ✅ FIX APPLIED HERE ONLY
-    history_section = 'Recent conversation:\n' + history_text if history_text else ''
-
-    user_prompt = f"""Context from documents:
+{f"Conversation memory from previous turns:{chr(10)}{standalone_ctx}{chr(10)}" if standalone_ctx else ""}
+Document Context:
 {context}
 
-{history_section}
+{"Previous conversation:" + chr(10) + history_str if history_str else ""}
 
-Question: {query}
+User Question: {query}
 
-Answer based on the context above:"""
+Instructions:
+- Answer only from the document context above.
+- Use conversation memory above to understand context from prior questions.
+- If the answer is not in the context, say "The document does not contain information about this topic."
+- Be precise, clear and helpful.
+- Cite relevant parts naturally.
+"""
 
-    messages = [
-        {"role": "system", "content": system},
-        {"role": "user", "content": user_prompt},
-    ]
-
-    try:
-        answer = generate_chat_response(messages)
-    except Exception as e:
-        answer = f"LLM error: {e}"
-
-    confidence = calculate_confidence(answer, query)
+    messages = [{"role": "user", "content": prompt}]
+    answer = generate_chat_response(messages)
+    if not answer:
+        answer = "⚠️ Could not generate an answer. Please try again."
 
     return {
-        "answer": answer or "No answer generated.",
-        "confidence": confidence,
-        "sources": list(sources),
+        "answer": answer,
+        "confidence": round(min(confidence, 1.0), 3),
+        "sources": sources,
     }
 
 
-# ── Multi-file aware retrieval ────────────────────────────────
-
-def answer_from_multiple_documents(
-    query: str,
-    session_id: str,
-    user_id: str,
-) -> dict:
-    """Same as answer_from_documents — namespace already merges all files per session."""
-    return answer_from_documents(query, session_id, user_id)
-
-
-# ── Summarization ─────────────────────────────────────────────
+# ──────────────────────────────────────────────────────────────────────────────
+# 3. SUMMARIZE DOCUMENTS
+# ──────────────────────────────────────────────────────────────────────────────
 
 def summarize_documents(session_id: str, user_id: str) -> str:
     """
-    Generate a summary of all indexed documents in the session.
+    Retrieve a broad sample of indexed chunks and generate a document summary.
     """
     namespace = f"{user_id}_{session_id}"
     store = get_vector_store(namespace)
+    if not store or store["index"].ntotal == 0:
+        return "No documents are indexed in this session. Please upload a file first."
 
-    if store["index"].ntotal == 0:
-        return "No documents to summarize."
+    texts = store.get("texts", [])
+    if not texts:
+        return "No text content found in the indexed documents."
 
-    # Use all stored text chunks (up to limit)
-    all_texts = store.get("texts", [])
-    combined = " ".join(all_texts)[:MAX_CONTEXT_CHARS * 2]
+    total = len(texts)
+    step = max(1, total // 20)
+    sampled = texts[::step][:20]
+    combined = "\n\n---\n\n".join(sampled)
 
-    if not combined.strip():
-        return "No meaningful content found."
+    prompt = f"""You are a document summarization expert.
 
-    prompt = f"""Summarize the following document content clearly and concisely.
-Include: main topics, key points, and important data/facts.
+Below is a sample of content extracted from a document. Provide:
+1. A concise overall summary (2-3 paragraphs).
+2. The key topics covered.
+3. Any important facts or data points.
 
-Document content:
+Document Content Sample:
 {combined}
 
-Provide a structured summary with bullet points:"""
+Provide a clear, structured summary."""
 
-    messages = [{"role": "user", "content": prompt}]
-    return generate_chat_response(messages) or "Summary generation failed."
+    summary = generate_chat_response([{"role": "user", "content": prompt}])
+    if not summary:
+        return "⚠️ Could not generate summary. Please try again."
+
+    try:
+        save_summary(session_id, user_id, "Document Summary", summary)
+    except Exception:
+        pass
+
+    return summary
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# 4. GENERATE STANDALONE QUESTION + ANSWER SUMMARY
+#    Called after every chat turn (Chat / QnA / NL2SQL modes)
+# ──────────────────────────────────────────────────────────────────────────────
+
+def generate_standalone_and_summary(
+    user_question: str,
+    assistant_answer: str,
+    session_id: str,
+    user_id: str,
+    mode: str = "Chat",
+) -> dict:
+    """
+    After every Q&A turn:
+    1. Accumulates ALL previous standalone entries for the session.
+    2. Generates a NEW standalone question that incorporates full conversation context.
+    3. Stores the entry in standalone.db (username, session_id, standalone_question, standalone_answer).
+    4. Returns the standalone_question and answer_summary for the frontend to display.
+
+    This ensures the (N+1)th question always has full memory of the previous N turns.
+    """
+    result = generate_and_store_standalone(
+        user_id=user_id,
+        session_id=session_id,
+        current_question=user_question,
+        current_answer=assistant_answer,
+        mode=mode,
+        llm_fn=generate_chat_response,
+    )
+
+    return {
+        "standalone_question": result.get("standalone_question", user_question),
+        "answer_summary": result.get("standalone_answer", assistant_answer[:200]),
+    }

@@ -1,5 +1,5 @@
 """
-nl2sql.py  —  Fast NL2SQL engine with multi-file support + summarization
+nl2sql.py — NL2SQL engine with full session chat memory + accurate schema analysis.
 """
 
 import sqlite3
@@ -10,9 +10,12 @@ import os
 from typing import List, Dict, Any, Optional
 
 from backend.llm.groq_client import generate_chat_response
-from backend.core.chat_history_manager import get_file_memory
+from backend.core.chat_history_manager import get_file_memory, get_chat_history
 
-# ── Data loading ──────────────────────────────────────────────
+MAX_HISTORY = 20  # full history for follow-up questions
+
+
+# ── Data normalization ─────────────────────────────────────────
 
 def _normalize_column(col) -> str:
     if col is None:
@@ -39,7 +42,6 @@ def _normalize_dataframe(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def _load_file_to_df(file_dict: Dict) -> Optional[pd.DataFrame]:
-    """Load a single file dict into a DataFrame. Supports CSV, XLS, XLSX."""
     try:
         if not isinstance(file_dict, dict):
             return None
@@ -47,17 +49,13 @@ def _load_file_to_df(file_dict: Dict) -> Optional[pd.DataFrame]:
         filename = str(file_dict.get("filename", "")).lower()
         if not path or not os.path.exists(path):
             return None
-
         if filename.endswith(".csv"):
             return pd.read_csv(path, on_bad_lines="skip")
         if filename.endswith((".xlsx", ".xls")):
             return pd.read_excel(path)
         if filename.endswith((".db", ".sqlite")):
-            # Expose all tables
             conn = sqlite3.connect(path)
-            tables = conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table'"
-            ).fetchall()
+            tables = conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
             if tables:
                 dfs = []
                 for (t,) in tables:
@@ -72,13 +70,13 @@ def _load_file_to_df(file_dict: Dict) -> Optional[pd.DataFrame]:
         print("❌ File load error:", e)
     return None
 
-# ── Temp DB builder ───────────────────────────────────────────
+
+# ── Temp DB builder ────────────────────────────────────────────
 
 def create_temp_db(files: List[Dict]) -> tuple:
     """
-    Load all files into a single in-memory/temp SQLite DB.
-    Supports multiple files simultaneously.
-    Returns (db_path, tables_info_list).
+    Load all files into a single temp SQLite DB.
+    Returns (db_path, detailed_tables_info_list).
     """
     temp_db = tempfile.NamedTemporaryFile(delete=False, suffix=".db")
     conn = sqlite3.connect(temp_db.name)
@@ -90,11 +88,9 @@ def create_temp_db(files: List[Dict]) -> tuple:
     for file_dict in files:
         if not isinstance(file_dict, dict):
             continue
-
         filename = str(file_dict.get("filename", "unknown")).lower()
         base_name = _normalize_column(os.path.splitext(filename)[0])
 
-        # Handle multi-sheet Excel
         if filename.endswith((".xlsx", ".xls")):
             try:
                 path = file_dict.get("file_path")
@@ -105,7 +101,15 @@ def create_temp_db(files: List[Dict]) -> tuple:
                     df = _normalize_dataframe(df)
                     tname = _normalize_column(f"{base_name}_{sheet_name}")
                     df.to_sql(tname, conn, index=False, if_exists="replace")
-                    tables.append(f"{tname} ({', '.join(df.columns)})")
+                    # Include sample data in schema description for better LLM understanding
+                    sample = df.head(3).to_dict(orient="records")
+                    tables.append({
+                        "table": tname,
+                        "columns": list(df.columns),
+                        "rows": len(df),
+                        "sample": sample,
+                        "description": f"{tname} ({', '.join(df.columns)})"
+                    })
                 continue
             except Exception as e:
                 print("❌ Excel multi-sheet error:", e)
@@ -113,19 +117,25 @@ def create_temp_db(files: List[Dict]) -> tuple:
         df = _load_file_to_df(file_dict)
         if df is None or df.empty:
             continue
-
         df = _normalize_dataframe(df)
         try:
             df.to_sql(base_name, conn, index=False, if_exists="replace")
-            tables.append(f"{base_name} ({', '.join(df.columns)})")
+            sample = df.head(3).to_dict(orient="records")
+            tables.append({
+                "table": base_name,
+                "columns": list(df.columns),
+                "rows": len(df),
+                "sample": sample,
+                "description": f"{base_name} ({', '.join(df.columns)})"
+            })
         except Exception as e:
             print("❌ SQL insert error:", e)
-            continue
 
     conn.close()
     return temp_db.name, tables
 
-# ── LLM helpers ───────────────────────────────────────────────
+
+# ── LLM helpers ────────────────────────────────────────────────
 
 FORBIDDEN_SQL = {"INSERT", "UPDATE", "DELETE", "DROP", "ALTER", "CREATE"}
 
@@ -162,23 +172,55 @@ def _clean_sql(sql: str) -> str:
     match = re.search(r"(SELECT|WITH)\s.+", sql, re.IGNORECASE)
     return match.group(0).strip() if match else ""
 
-# ── SQL generation ────────────────────────────────────────────
 
-def generate_sql(query: str, tables_info: List[str]) -> str:
-    schema = "\n".join(tables_info) if tables_info else ""
+# ── SQL generation with full schema + history ─────────────────
+
+def generate_sql(query: str, tables_info: List[Dict], chat_history: List[Dict] = None) -> str:
+    """
+    Generate SQL using full table schema (columns + sample data) + chat history.
+    This prevents hallucination of column names.
+    """
+    # Build rich schema description
+    schema_parts = []
+    for t in tables_info:
+        table_name = t.get("table", t.get("description", "").split(" (")[0])
+        columns = t.get("columns", [])
+        sample = t.get("sample", [])
+        rows = t.get("rows", "?")
+
+        schema_parts.append(f"Table: {table_name}")
+        schema_parts.append(f"  Columns: {', '.join(str(c) for c in columns)}")
+        schema_parts.append(f"  Row count: {rows}")
+        if sample:
+            schema_parts.append(f"  Sample data: {sample[:2]}")
+
+    schema = "\n".join(schema_parts)
+
+    # Include recent history for context (follow-up question support)
+    history_text = ""
+    if chat_history:
+        recent = chat_history[-MAX_HISTORY:]
+        history_text = "\n".join(
+            f"{m['role'].title()}: {m['content']}" for m in recent
+            if m.get("content")
+        )
+
+    history_section = f"\nRecent conversation (for context on follow-up questions):\n{history_text}\n" if history_text else ""
+
     prompt = f"""You are an expert SQLite SQL generator.
 
-Available tables (name + columns):
-{schema}
+EXACT table schema (use ONLY these exact column names):
 
+{schema}
+{history_section}
 Rules:
 - ONLY generate SELECT queries
-- Use EXACT column names from the schema
-- DO NOT invent columns
-- Always include FROM clause
-- Use COUNT, SUM, AVG, MAX, MIN for aggregation questions
+- Use EXACT column names from the schema above — DO NOT invent or guess column names
+- Always include FROM clause with the exact table name
+- Use COUNT, SUM, AVG, MAX, MIN for aggregation
 - Add LIMIT 100 if not specified
-- For multi-table queries use JOIN appropriately
+- For multi-table queries use JOIN with correct column names
+- If the question is a follow-up, use conversation history to understand context
 
 Return ONLY the raw SQL query, nothing else.
 
@@ -188,21 +230,27 @@ Question: {query}"""
     return _clean_sql(raw)
 
 
-def _retry_sql(query: str, tables_info: List[str], error_msg: str) -> str:
-    schema = "\n".join(tables_info)
-    prompt = f"""The SQL query failed with this error: {error_msg}
+def _retry_sql(query: str, tables_info: List[Dict], error_msg: str) -> str:
+    schema_parts = []
+    for t in tables_info:
+        desc = t.get("description") or f"{t.get('table', 'unknown')} ({', '.join(t.get('columns', []))})"
+        schema_parts.append(desc)
+    schema = "\n".join(schema_parts)
 
-Schema:
+    prompt = f"""The SQL query failed with error: {error_msg}
+
+Schema (EXACT column names):
 {schema}
 
 Original question: {query}
 
-Fix the SQL and return ONLY the corrected SQL query."""
+Fix the SQL using ONLY the exact column names listed above. Return ONLY the corrected SQL query."""
 
     raw = _safe_llm([{"role": "user", "content": prompt}])
     return _clean_sql(raw)
 
-# ── SQL execution ─────────────────────────────────────────────
+
+# ── SQL execution ──────────────────────────────────────────────
 
 def execute_sql(sql: str, db_path: str) -> Dict[str, Any]:
     if not sql:
@@ -218,24 +266,31 @@ def execute_sql(sql: str, db_path: str) -> Dict[str, Any]:
     except Exception as e:
         return {"error": str(e), "rows": [], "columns": []}
 
-# ── Answer generation ─────────────────────────────────────────
 
-def generate_answer(query: str, rows, columns) -> str:
+# ── Answer generation ──────────────────────────────────────────
+
+def generate_answer(query: str, rows, columns, chat_history: List[Dict] = None) -> str:
     if not rows:
         return "No results found in your uploaded data for this query."
 
     df = pd.DataFrame(rows, columns=columns)
 
-    # For simple single-value results
     if len(df) == 1 and len(columns) == 1:
         val = df.iloc[0, 0]
         return f"The answer is **{val}**."
 
-    # For small results, describe them
     if len(df) <= 5:
         data_str = df.to_markdown(index=False)
+        history_text = ""
+        if chat_history:
+            recent = chat_history[-6:]
+            history_text = "\n".join(f"{m['role'].title()}: {m['content']}" for m in recent if m.get("content"))
+
+        history_section = f"\nConversation context:\n{history_text}\n" if history_text else ""
+
         prompt = f"""Given this query: "{query}"
-And this result:
+{history_section}
+Result:
 {data_str}
 
 Provide a brief, clear natural language answer (2-3 sentences max)."""
@@ -246,10 +301,8 @@ Provide a brief, clear natural language answer (2-3 sentences max)."""
 
 
 def generate_summary(rows, columns) -> str:
-    """Generate data insights for the SQL result."""
     if not rows:
         return "No data to summarize."
-
     df = pd.DataFrame(rows, columns=columns)
     prompt = f"""Analyze this data and provide exactly 3 bullet-point insights.
 Each insight must mention specific numbers or trends.
@@ -259,14 +312,10 @@ Data (first 20 rows):
 {df.head(20).to_dict(orient='records')}
 
 Return exactly 3 bullet points:"""
-
     return _safe_llm([{"role": "user", "content": prompt}])
 
 
 def generate_sql_summary_all(session_id: str, user_id: str) -> str:
-    """
-    Summarize ALL data loaded in the session — used for the Summarize button in SQL mode.
-    """
     files = get_file_memory(session_id, user_id)
     if not files:
         return "No files uploaded yet."
@@ -279,48 +328,55 @@ def generate_sql_summary_all(session_id: str, user_id: str) -> str:
     conn = sqlite3.connect(db_path)
 
     for table_info in tables_info:
-        table_name = table_info.split(" (")[0]
+        table_name = table_info.get("table") or table_info.get("description", "").split(" (")[0]
         try:
             df = pd.read_sql_query(f"SELECT * FROM {table_name} LIMIT 50", conn)
             if df.empty:
                 continue
+            prompt = f"""Summarize the table '{table_name}' with columns: {list(df.columns)}.
 
-            prompt = f"""Summarize the table '{table_name}' with these columns: {list(df.columns)}.
 Data sample:
 {df.head(10).to_dict(orient='records')}
 
 Provide 2-3 key insights about this data."""
-
             summary = _safe_llm([{"role": "user", "content": prompt}])
             summaries.append(f"**{table_name}:**\n{summary}")
         except Exception as e:
             print(f"Summary error for {table_name}:", e)
 
     conn.close()
+    try:
+        os.remove(db_path)
+    except Exception:
+        pass
     return "\n\n".join(summaries) if summaries else "Could not generate summary."
 
-# ── Main pipeline ─────────────────────────────────────────────
 
-def run_nl2sql_pipeline(query: str, session_id: str, user_id: str) -> Dict:
+# ── Main pipeline ──────────────────────────────────────────────
+
+def run_nl2sql_pipeline(
+    query: str,
+    session_id: str,
+    user_id: str,
+    chat_history: List[Dict] = None,
+) -> Dict:
     """
-    Full NL2SQL pipeline:
-    1. Load all files from session memory
-    2. Create temp SQLite DB (multi-file)
-    3. Generate SQL via LLM
-    4. Execute + retry on failure
-    5. Generate natural language answer + insights
+    Full NL2SQL pipeline with chat memory for follow-up questions.
     """
     files = get_file_memory(session_id, user_id)
     if not files:
         return {"answer": "⚠️ Please upload a CSV or Excel file first."}
 
     db_path, tables_info = create_temp_db(files)
-
     if not tables_info:
         return {"answer": "⚠️ No valid structured data found. Upload a CSV or Excel file."}
 
-    # Generate SQL
-    sql = generate_sql(query, tables_info)
+    # Load history if not provided
+    if chat_history is None:
+        chat_history = get_chat_history(session_id, user_id)
+
+    # Generate SQL with full schema + history context
+    sql = generate_sql(query, tables_info, chat_history=chat_history)
 
     if not sql:
         return {
@@ -335,21 +391,24 @@ def run_nl2sql_pipeline(query: str, session_id: str, user_id: str) -> Dict:
     if results.get("error"):
         sql = _retry_sql(query, tables_info, results["error"])
         results = execute_sql(sql, db_path)
-
-    if results.get("error"):
-        return {
-            "answer": f"❌ SQL Error: {results['error']}",
-            "sql": sql,
-            "rows": [],
-            "columns": [],
-        }
+        if results.get("error"):
+            try:
+                os.remove(db_path)
+            except Exception:
+                pass
+            return {
+                "answer": f"❌ SQL Error: {results['error']}",
+                "sql": sql,
+                "rows": [],
+                "columns": [],
+            }
 
     rows = results.get("rows", [])
     columns = results.get("columns", [])
-    answer = generate_answer(query, rows, columns)
+
+    answer = generate_answer(query, rows, columns, chat_history=chat_history)
     summary = generate_summary(rows, columns) if rows else ""
 
-    # Cleanup temp DB
     try:
         os.remove(db_path)
     except Exception:

@@ -172,7 +172,7 @@ class TestConfidenceScore:
     """Tests for utils/confidence_score.py"""
 
     def setup_method(self):
-        from utils.confidence_score import calculate_confidence
+        from frontend.utils.confidence_score import calculate_confidence
         self.calc = calculate_confidence
 
     def test_high_confidence_long_answer(self):
