@@ -660,7 +660,7 @@ def chat_page():
 # ═══════════════════════════════════════════════════════════════════════════════
 
 page = st.session_state.page
-if page == "login":
+if page == "login": 
     login_page()
 elif page == "register":
     register_page()
